@@ -38,6 +38,15 @@ console=ttyAMA0,115200 root=/dev/ubiblock0_0 ubi.block=0,rootfs
 并重算 `kernel-1` 上所有 `crc32`/`sha1`/`sha256` 的哈希，最后自校验（命中次数、哈希、FIT 结构、16MiB 槽位余量）。
 `scripts/verify.py` 会再独立复核一遍产物。
 
+## 构建缓存
+
+流水线缓存两类东西（`actions/cache`，滚动 key）：
+
+- `.owrt-cache/dl`：源码包下载目录（通过 `CONFIG_DOWNLOAD_FOLDER` 指到源码树外，避免挡住 `git clone`）
+- `.owrt-cache/ccache`：ccache 编译缓存（`CONFIG_CCACHE=y`，4G 上限、content 校验）
+
+首次构建没有缓存、耗时与之前相同；**从第二次起** `make download` 直接命中、重复编译基本全命中 ccache。
+
 ## 手动触发
 
 Actions → `build-zwrt-f7005tv3` → Run workflow：
