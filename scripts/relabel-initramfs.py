@@ -160,7 +160,9 @@ def main():
     if comp == "gzip":
         data2 = gzip.compress(raw2, compresslevel=9, mtime=0)
     elif comp == "xz":
-        data2 = lzma.compress(raw2, preset=6)
+        # 必须沿用上游的 CRC32 校验（内核 xz 解码器不一定支持 CRC64）
+        data2 = lzma.compress(raw2, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32,
+                              filters=[{"id": lzma.FILTER_LZMA2, "preset": 6}])
     else:
         data2 = raw2
     ird.props["data"] = data2
