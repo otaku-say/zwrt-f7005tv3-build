@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "build = 全量编译；probe = 参考件补丁自检；post = 生成可写 16MiB 内存版；relabel = 改默认 LAN IP 重打正式包"
+        description: "build = 全量编译（手动触发时总是构建）；probe = 参考件补丁自检；post = 生成可写 16MiB 内存版；relabel = 改默认 LAN IP 重打正式包"
         type: choice
         options: [build, probe, post, relabel]
         default: build
@@ -13,16 +13,246 @@ on:
         default: next
         type: string
       lan_ip:
-        description: "relabel 模式用：把默认 LAN 管理地址改成这个（会写进 squashfs，扛得住恢复出厂）"
+        description: "relabel 模式用：把默认 LAN 管理地址改成这个"
         default: "192.168.1.1"
         type: string
-  push:
-    tags: ["v*"]
+  # 每天 21:00 UTC = 次日 05:00 Asia/Shanghai
+  schedule:
+    - cron: "0 21 * * *"
 
 permissions:
   contents: write
 
 jobs:
+  # ------------------------------------------------------------------
+  # 1) 定时任务先比上游 HEAD 和最近一次发布的 SHA，没变就什么都不做
+  # ------------------------------------------------------------------
+  check:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'build')
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.up.outputs.sha }}
+      changed: ${{ steps.up.outputs.changed }}
+    steps:
+      - name: Compare upstream HEAD with last release
+        id: up
+        run: |
+          set -e
+          REF="${{ inputs.upstream_ref || 'next' }}"
+          SHA=$(git ls-remote https://github.com/fxfall/ZWRT.git "refs/heads/$REF" | cut -f1)
+          echo "upstream HEAD ($REF): $SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "手动触发：强制构建"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LAST=$(curl -sH "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+                 | python3 -c "import sys,json;print(json.load(sys.stdin).get('tag_name',''))")
+          echo "last release: ${LAST:-<none>}"
+          case "$LAST" in
+            "") echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+            *-"${SHA:0:8}") echo "上游未变，跳过本次构建"; echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  # ------------------------------------------------------------------
+  # 2) 有更新（或手动触发）→ 全量编译 + 按 IP 出两份产物
+  # ------------------------------------------------------------------
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex \
+            gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev \
+            libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c \
+            rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
+            xxd zlib1g-dev zstd
+
+      - name: Restore dl + ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .owrt-cache/dl
+            .owrt-cache/ccache
+          key: zwrt-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-${{ github.ref_name }}-
+            zwrt-
+
+      - name: Clone upstream ZWRT at checked commit
+        run: |
+          set -e
+          SHA="${{ needs.check.outputs.sha }}"
+          REF="${{ inputs.upstream_ref || 'next' }}"
+          git init -q zwrt
+          cd zwrt
+          git remote add origin https://github.com/fxfall/ZWRT.git
+          git fetch -q --depth 1 origin "$SHA" 2>/dev/null || git fetch -q --depth 1 origin "$REF"
+          git checkout -q FETCH_HEAD
+          SHA=$(git rev-parse HEAD)
+          echo "UPSTREAM_SHA=$SHA" >> "$GITHUB_ENV"
+          echo "UPSTREAM_TIME=$(git log -1 --format=%cI)" >> "$GITHUB_ENV"
+          echo "upstream commit: $SHA"
+          git log -1 --format='%h %cI %s'
+
+      - name: Install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure zte_f7005tv3
+        working-directory: zwrt
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.owrt-cache/dl" "$GITHUB_WORKSPACE/.owrt-cache/ccache"
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_CCACHE=y
+          CONFIG_DOWNLOAD_FOLDER="$GITHUB_WORKSPACE/.owrt-cache/dl"
+          EOF
+          make defconfig
+          echo "=== selected target ==="
+          grep -E '^CONFIG_TARGET_.*(zte|DEVICE_zte_f7005tv3)|ROOTFS_INITRAMFS' .config
+
+      - name: Download sources
+        working-directory: zwrt
+        run: make download -j8 || make download -j1
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.owrt-cache/ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: "1"
+          CCACHE_COMPILERCHECK: content
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          ccache -z || true
+          make -j"$(nproc)" || make -j1 V=s
+          echo "=== ccache stats ==="
+          ccache -s || true
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p out
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*initramfs.itb out/
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*squashfs-sysupgrade.bin out/
+          cp zwrt/bin/targets/zte/zx279133/*.manifest out/ 2>/dev/null || true
+          ls -l out
+
+      - name: Patch kernel cmdline (root=/dev/ubiblock0_0)
+        run: |
+          set -e
+          SYS=$(ls out/*squashfs-sysupgrade.bin)
+          python3 scripts/patch-cmdline.py "$SYS" out/patched-sysupgrade.bin
+          python3 scripts/verify.py out/*f7005tv3*initramfs.itb out/patched-sysupgrade.bin
+
+      # 两个 IP 版本，文件名前缀为上海时间（精确到秒）
+      - name: Produce per-IP images (192.168.1.1 / 192.168.2.1)
+        run: |
+          set -e
+          TS=$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)
+          echo "BUILD_TS=$TS" >> "$GITHUB_ENV"
+          echo "build timestamp (Asia/Shanghai): $TS"
+          mkdir -p rel
+          ITB=$(ls out/*f7005tv3*initramfs.itb)
+
+          # --- 192.168.1.1 ---
+          cp out/patched-sysupgrade.bin \
+             "rel/${TS}-immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-192.168.1.1.bin"
+          python3 scripts/make-initramfs-slot.py "$ITB" \
+             "rel/${TS}-immortalwrt-zte_f7005tv3-initramfs-16m-writable-lan-192.168.1.1.bin"
+
+          # --- 192.168.2.1 ---
+          python3 scripts/relabel-image.py out/*f7005tv3*squashfs-sysupgrade.bin 192.168.2.1 \
+             "rel/${TS}-immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-192.168.2.1.bin"
+          python3 scripts/relabel-initramfs.py "$ITB" 192.168.2.1 /tmp/itb-2.1.itb
+          python3 scripts/make-initramfs-slot.py /tmp/itb-2.1.itb \
+             "rel/${TS}-immortalwrt-zte_f7005tv3-initramfs-16m-writable-lan-192.168.2.1.bin"
+
+          echo "=== verify both sysupgrade images ==="
+          python3 scripts/verify.py rel/*lan-192.168.1.1.bin rel/*lan-192.168.2.1.bin
+          echo "=== verify 192.168.2.1 default ip inside rootfs ==="
+          T=$(mktemp -d); tar -xf "rel/${TS}-immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-192.168.2.1.bin" -C "$T"
+          sudo unsquashfs -cat "$T"/*/root "/etc/uci-defaults/99-zte-onu-network" | grep -n "ipaddr"
+          ls -l rel
+
+      - name: Build info
+        run: |
+          {
+            echo "upstream: fxfall/ZWRT@${UPSTREAM_SHA} (${UPSTREAM_TIME})"
+            echo "target: zte/zx279133 device zte_f7005tv3"
+            echo "build time (Asia/Shanghai): ${BUILD_TS}"
+            echo "workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "刷 192.168.1.1 用 *-lan-192.168.1.1.bin；刷 192.168.2.1 用 *-lan-192.168.2.1.bin。"
+            echo
+            head -3 rel/*.manifest 2>/dev/null || true
+          } | tee rel/BUILD-INFO.txt
+
+      - name: Checksums
+        run: |
+          cd rel
+          sha256sum *.bin > sha256sums
+          cat sha256sums
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zwrt-f7005tv3-${{ env.BUILD_TS }}-${{ env.UPSTREAM_SHA }}
+          path: rel/
+          if-no-files-found: warn
+
+      - name: Save dl + ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .owrt-cache/dl
+            .owrt-cache/ccache
+          key: zwrt-${{ github.ref_name }}-${{ github.run_id }}
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="zwrt-f7005tv3-${BUILD_TS}-${UPSTREAM_SHA:0:8}"
+          {
+            echo "自上游 fxfall/ZWRT ${UPSTREAM_SHA}（${UPSTREAM_TIME}）编译，构建时间 ${BUILD_TS}（上海）。"
+            echo
+            echo "- 192.168.1.1 机器：*-immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-192.168.1.1.bin"
+            echo "- 192.168.2.1 机器：*-immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-192.168.2.1.bin"
+            echo "- *-initramfs-16m-writable-lan-<IP>.bin 是首次刷机用的内存版（16MiB，可直接写 kernel2 槽）"
+            echo
+            echo "注意：不要用上游原始包（*zwrt-zte-zx279133*sysupgrade.bin）刷机，它内核 cmdline 没有 root=，会起不来。"
+          } > notes.md
+          gh release create "$TAG" rel/* --title "ZWRT F7005TV3 ${BUILD_TS}" --notes-file notes.md
+          echo "released $TAG"
+
+  # ------------------------------------------------------------------
+  # 3) 其余手工模式
+  # ------------------------------------------------------------------
   probe:
     if: inputs.mode == 'probe'
     runs-on: ubuntu-24.04
@@ -48,7 +278,6 @@ jobs:
           name: probe-sysupgrade-patched
           path: out/
 
-
   post:
     if: inputs.mode == 'post'
     runs-on: ubuntu-24.04
@@ -72,7 +301,6 @@ jobs:
         with:
           name: initramfs-16m-writable
           path: out/
-
 
   relabel:
     if: inputs.mode == 'relabel'
@@ -104,7 +332,6 @@ jobs:
           python3 scripts/relabel-initramfs.py initramfs.itb "${{ inputs.lan_ip }}" out/initramfs-lan.itb
           python3 scripts/make-initramfs-slot.py out/initramfs-lan.itb \
             "out/immortalwrt-zte_f7005tv3-initramfs-16m-writable-lan-${{ inputs.lan_ip }}.bin"
-
       - name: Relabel default LAN IP
         run: |
           set -e
@@ -112,7 +339,7 @@ jobs:
           python3 scripts/relabel-image.py in.bin "${{ inputs.lan_ip }}" "out/$OUT"
           echo "--- 复核：新 rootfs 里的默认 IP"
           T=$(mktemp -d); tar -xf "out/$OUT" -C "$T"
-          unsquashfs -cat "$T"/*/root "/etc/uci-defaults/99-zte-onu-network" | grep -n "ipaddr"
+          sudo unsquashfs -cat "$T"/*/root "/etc/uci-defaults/99-zte-onu-network" | grep -n "ipaddr"
           echo "--- 复核：内核 cmdline"
           python3 scripts/verify.py "out/$OUT"
           sha256sum out/* | tee out/sha256sums
@@ -120,161 +347,3 @@ jobs:
         with:
           name: sysupgrade-lan-${{ inputs.lan_ip }}
           path: out/
-
-  build:
-    if: inputs.mode == 'build' || github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
-            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex \
-            gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
-            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
-            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev \
-            libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
-            python3 python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c \
-            rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
-            xxd zlib1g-dev zstd
-
-      - name: Restore dl + ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .owrt-cache/dl
-            .owrt-cache/ccache
-          key: zwrt-${{ github.ref_name }}-${{ github.run_id }}
-          restore-keys: |
-            zwrt-${{ github.ref_name }}-
-            zwrt-
-
-      - name: Clone upstream ZWRT at latest commit
-        run: |
-          set -e
-          git clone --depth 1 --branch "${{ inputs.upstream_ref || 'next' }}" https://github.com/fxfall/ZWRT.git zwrt
-          cd zwrt
-          SHA=$(git rev-parse HEAD)
-          echo "UPSTREAM_SHA=$SHA" >> "$GITHUB_ENV"
-          echo "UPSTREAM_TIME=$(git log -1 --format=%cI)" >> "$GITHUB_ENV"
-          echo "upstream commit: $SHA"
-          git log -1 --format='%h %cI %s'
-
-      - name: Install feeds
-        working-directory: zwrt
-        run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Configure zte_f7005tv3
-        working-directory: zwrt
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/.owrt-cache/dl" "$GITHUB_WORKSPACE/.owrt-cache/ccache"
-          cat > .config <<EOF
-          CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y
-          CONFIG_TARGET_ROOTFS_INITRAMFS=y
-          CONFIG_CCACHE=y
-          CONFIG_DOWNLOAD_FOLDER="$GITHUB_WORKSPACE/.owrt-cache/dl"
-          EOF
-          make defconfig
-          echo "=== selected target ==="
-          grep -E '^CONFIG_TARGET_.*(zte|DEVICE_zte_f7005tv3)|ROOTFS_INITRAMFS' .config
-          grep -E '^CONFIG_CMDLINE' target/linux/zte/zx279133/config-7.3 || true
-
-      - name: Download sources
-        working-directory: zwrt
-        run: make download -j8 || make download -j1
-
-      - name: Build firmware
-        working-directory: zwrt
-        env:
-          CCACHE_DIR: ${{ github.workspace }}/.owrt-cache/ccache
-          CCACHE_MAXSIZE: 4G
-          CCACHE_COMPRESS: "1"
-          CCACHE_COMPILERCHECK: content
-        run: |
-          mkdir -p "$CCACHE_DIR"
-          ccache -z || true
-          make -j"$(nproc)" || make -j1 V=s
-          echo "=== ccache stats ==="
-          ccache -s || true
-
-      - name: Collect artifacts
-        run: |
-          set -e
-          mkdir -p out
-          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*initramfs.itb out/
-          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*squashfs-sysupgrade.bin out/
-          cp zwrt/bin/targets/zte/zx279133/*.manifest out/ 2>/dev/null || true
-          cp zwrt/bin/targets/zte/zx279133/sha256sums out/upstream-sha256sums.txt 2>/dev/null || true
-          ls -l out
-
-      - name: Patch kernel cmdline (root=/dev/ubiblock0_0)
-        run: |
-          set -e
-          SYS=$(ls out/*squashfs-sysupgrade.bin)
-          python3 scripts/patch-cmdline.py "$SYS" out/immortalwrt-zte_f7005tv3-squashfs-sysupgrade-patched.bin
-          python3 scripts/verify.py out/*f7005tv3*initramfs.itb out/*patched.bin
-          sha256sum out/* > out/sha256sums
-          cat out/sha256sums
-
-      - name: Save dl + ccache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .owrt-cache/dl
-            .owrt-cache/ccache
-          key: zwrt-${{ github.ref_name }}-${{ github.run_id }}
-
-      - name: Writable 16MiB initramfs slot image
-        run: |
-          set -e
-          ITB=$(ls out/*f7005tv3*initramfs.itb | head -1)
-          python3 scripts/make-initramfs-slot.py "$ITB" out/immortalwrt-zte_f7005tv3-initramfs-16m-writable.bin
-          sha256sum out/immortalwrt-zte_f7005tv3-initramfs-16m-writable.bin
-
-      - name: Build info
-        run: |
-          {
-            echo "upstream: fxfall/ZWRT@${UPSTREAM_SHA} (${UPSTREAM_TIME})"
-            echo "target: zte/zx279133 device zte_f7005tv3"
-            echo "workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo
-            echo "=== manifest head ==="
-            head -5 out/*.manifest 2>/dev/null || true
-            echo
-            echo "=== files ==="
-            ls -l out
-          } | tee out/BUILD-INFO.txt
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: zwrt-f7005tv3-${{ env.UPSTREAM_SHA }}
-          path: out/
-          if-no-files-found: warn
-
-      - name: Publish release
-        if: success()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          TAG="zwrt-f7005tv3-$(date -u +%Y%m%d-%H%M)-${UPSTREAM_SHA:0:8}"
-          {
-            echo "自上游 fxfall/ZWRT ${UPSTREAM_SHA}（${UPSTREAM_TIME}）编译，target zte_f7005tv3。"
-            echo
-            echo "- *-initramfs.itb: 内存试跑版（TFTP 加载 + bootm 0x88000000#config-1）"
-            echo "- *-squashfs-sysupgrade.bin: 上游原包"
-            echo "- *-squashfs-sysupgrade-patched.bin: 内核内置 cmdline 已改成 root=/dev/ubiblock0_0 ubi.block=0,rootfs 并重算 FIT 哈希，写入 flash 后能正常挂载根文件系统"
-            echo
-            echo "产物已通过 FIT 结构、config-1、哈希与 16MiB 槽位余量校验，详见 BUILD-INFO.txt 与 sha256sums。"
-          } > notes.md
-          gh release create "$TAG" out/* --title "ZWRT F7005TV3 $TAG" --notes-file notes.md
-          echo "released $TAG"
