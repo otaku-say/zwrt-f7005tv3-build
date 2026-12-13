@@ -90,6 +90,21 @@ jobs:
             | python3 -c "import sys,json;d=json.load(sys.stdin);a=[x for x in d['assets'] if x['name'].endswith('squashfs-sysupgrade.bin')][0];print(a['browser_download_url'])" > /tmp/url
           curl -sL -o in.bin "$(cat /tmp/url)"
           ls -l in.bin
+      - name: Fetch initramfs
+        run: |
+          set -e
+          curl -sH "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);a=[x for x in d['assets'] if x['name'].endswith('initramfs.itb')][0];print(a['browser_download_url'])" > /tmp/iurl
+          curl -sL -o initramfs.itb "$(cat /tmp/iurl)"
+          ls -l initramfs.itb
+      - name: Relabel initramfs (same LAN IP)
+        run: |
+          set -e
+          python3 scripts/relabel-initramfs.py initramfs.itb "${{ inputs.lan_ip }}" out/initramfs-lan.itb
+          python3 scripts/make-initramfs-slot.py out/initramfs-lan.itb \
+            "out/immortalwrt-zte_f7005tv3-initramfs-16m-writable-lan-${{ inputs.lan_ip }}.bin"
+
       - name: Relabel default LAN IP
         run: |
           set -e
@@ -100,7 +115,7 @@ jobs:
           unsquashfs -cat "$T"/*/root "/etc/uci-defaults/99-zte-onu-network" | grep -n "ipaddr"
           echo "--- 复核：内核 cmdline"
           python3 scripts/verify.py "out/$OUT"
-          sha256sum "out/$OUT" | tee out/sha256sums
+          sha256sum out/* | tee out/sha256sums
       - uses: actions/upload-artifact@v4
         with:
           name: sysupgrade-lan-${{ inputs.lan_ip }}
