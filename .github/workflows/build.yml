@@ -151,13 +151,14 @@ jobs:
         run: |
           set -e
           TAG="zwrt-f7005tv3-$(date -u +%Y%m%d-%H%M)-${UPSTREAM_SHA:0:8}"
-          gh release create "$TAG" out/* \
-            --title "ZWRT F7005TV3 $TAG" \
-            --notes "自上游 fxfall/ZWRT \`${UPSTREAM_SHA}\`（${UPSTREAM_TIME}）编译，target \`zte_f7005tv3\`。
-
-- \`*-initramfs.itb\`：内存试跑版（TFTP + \`bootm 0x88000000#config-1\`）
-- \`*-squashfs-sysupgrade.bin\`：上游原包
-- \`*-squashfs-sysupgrade-patched.bin\`：**已把内核内置 cmdline 改成 \`root=/dev/ubiblock0_0 ubi.block=0,rootfs\` 并重算 FIT 哈希**，用于写入 flash 后正常挂载根文件系统
-
-产物已通过 FIT 结构、config-1、哈希与 16MiB 槽位余量校验，详见 BUILD-INFO.txt 与 sha256sums。"
+          {
+            echo "自上游 fxfall/ZWRT ${UPSTREAM_SHA}（${UPSTREAM_TIME}）编译，target zte_f7005tv3。"
+            echo
+            echo "- *-initramfs.itb: 内存试跑版（TFTP 加载 + bootm 0x88000000#config-1）"
+            echo "- *-squashfs-sysupgrade.bin: 上游原包"
+            echo "- *-squashfs-sysupgrade-patched.bin: 内核内置 cmdline 已改成 root=/dev/ubiblock0_0 ubi.block=0,rootfs 并重算 FIT 哈希，写入 flash 后能正常挂载根文件系统"
+            echo
+            echo "产物已通过 FIT 结构、config-1、哈希与 16MiB 槽位余量校验，详见 BUILD-INFO.txt 与 sha256sums。"
+          } > notes.md
+          gh release create "$TAG" out/* --title "ZWRT F7005TV3 $TAG" --notes-file notes.md
           echo "released $TAG"
