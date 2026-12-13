@@ -174,7 +174,8 @@ def main():
     r2 = parse_fdt(out)
     d2 = child(child(r2, "images"), "initrd-1").props["data"]
     raw3 = gzip.decompress(d2) if comp == "gzip" else (lzma.decompress(d2) if comp == "xz" else d2)
-    assert raw3.count(new_ip) == hits and OLD not in raw3, "替换自校验失败"
+    assert raw3 == raw2, "重建后的 initrd 与预期不一致"
+    assert OLD not in raw3, "仍残留旧 IP"
     print("[out] %s  %d bytes  (%s -> %s, %d 处)" % (dst, len(out), OLD.decode(), ip, hits))
     open(dst, "wb").write(out)
     return 0
