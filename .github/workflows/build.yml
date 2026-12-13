@@ -1,0 +1,163 @@
+name: build-zwrt-f7005tv3
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "build = 全量编译上游最新代码；probe = 只对参考件跑 cmdline 补丁自检"
+        type: choice
+        options: [build, probe]
+        default: build
+      upstream_ref:
+        description: "上游 fxfall/ZWRT 的分支（默认 next）"
+        default: next
+        type: string
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    if: inputs.mode == 'probe'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch reference build (LionLuvia clean release)
+        run: |
+          set -e
+          mkdir -p ref out
+          API="https://api.github.com/repos/LionLuvia/zwrt-f7005tv3-build/releases"
+          URL=$(curl -fsSL "$API" | python3 -c "import sys,json;d=json.load(sys.stdin);t=[r for r in d if 'lumen' not in r['tag_name']][0];print(t['assets'][0]['browser_download_url'])")
+          echo "ref asset: $URL"
+          curl -fsSL -o ref/sysupgrade.bin "$URL"
+          ls -l ref
+      - name: Patch + verify
+        run: |
+          set -e
+          python3 scripts/patch-cmdline.py ref/sysupgrade.bin out/sysupgrade-patched.bin
+          python3 scripts/verify.py out/sysupgrade-patched.bin
+          sha256sum out/* | tee out/sha256sums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-sysupgrade-patched
+          path: out/
+
+  build:
+    if: inputs.mode == 'build' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex \
+            gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev \
+            libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c \
+            rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
+            xxd zlib1g-dev zstd
+
+      - name: Clone upstream ZWRT at latest commit
+        run: |
+          set -e
+          git clone --depth 1 --branch "${{ inputs.upstream_ref || 'next' }}" https://github.com/fxfall/ZWRT.git zwrt
+          cd zwrt
+          SHA=$(git rev-parse HEAD)
+          echo "UPSTREAM_SHA=$SHA" >> "$GITHUB_ENV"
+          echo "UPSTREAM_TIME=$(git log -1 --format=%cI)" >> "$GITHUB_ENV"
+          echo "upstream commit: $SHA"
+          git log -1 --format='%h %cI %s'
+
+      - name: Install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure zte_f7005tv3
+        working-directory: zwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          EOF
+          make defconfig
+          echo "=== selected target ==="
+          grep -E '^CONFIG_TARGET_.*(zte|DEVICE_zte_f7005tv3)|ROOTFS_INITRAMFS' .config
+          grep -E '^CONFIG_CMDLINE' target/linux/zte/zx279133/config-7.3 || true
+
+      - name: Download sources
+        working-directory: zwrt
+        run: make download -j8 || make download -j1
+
+      - name: Build firmware
+        working-directory: zwrt
+        run: |
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p out
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*initramfs.itb out/
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*squashfs-sysupgrade.bin out/
+          cp zwrt/bin/targets/zte/zx279133/*.manifest out/ 2>/dev/null || true
+          cp zwrt/bin/targets/zte/zx279133/sha256sums out/upstream-sha256sums.txt 2>/dev/null || true
+          ls -l out
+
+      - name: Patch kernel cmdline (root=/dev/ubiblock0_0)
+        run: |
+          set -e
+          SYS=$(ls out/*squashfs-sysupgrade.bin)
+          python3 scripts/patch-cmdline.py "$SYS" out/immortalwrt-zte_f7005tv3-squashfs-sysupgrade-patched.bin
+          python3 scripts/verify.py out/*f7005tv3*initramfs.itb out/*patched.bin
+          sha256sum out/* > out/sha256sums
+          cat out/sha256sums
+
+      - name: Build info
+        run: |
+          {
+            echo "upstream: fxfall/ZWRT@${UPSTREAM_SHA} (${UPSTREAM_TIME})"
+            echo "target: zte/zx279133 device zte_f7005tv3"
+            echo "workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "=== manifest head ==="
+            head -5 out/*.manifest 2>/dev/null || true
+            echo
+            echo "=== files ==="
+            ls -l out
+          } | tee out/BUILD-INFO.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zwrt-f7005tv3-${{ env.UPSTREAM_SHA }}
+          path: out/
+          if-no-files-found: warn
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="zwrt-f7005tv3-$(date -u +%Y%m%d-%H%M)-${UPSTREAM_SHA:0:8}"
+          gh release create "$TAG" out/* \
+            --title "ZWRT F7005TV3 $TAG" \
+            --notes "自上游 fxfall/ZWRT \`${UPSTREAM_SHA}\`（${UPSTREAM_TIME}）编译，target \`zte_f7005tv3\`。
+
+- \`*-initramfs.itb\`：内存试跑版（TFTP + \`bootm 0x88000000#config-1\`）
+- \`*-squashfs-sysupgrade.bin\`：上游原包
+- \`*-squashfs-sysupgrade-patched.bin\`：**已把内核内置 cmdline 改成 \`root=/dev/ubiblock0_0 ubi.block=0,rootfs\` 并重算 FIT 哈希**，用于写入 flash 后正常挂载根文件系统
+
+产物已通过 FIT 结构、config-1、哈希与 16MiB 槽位余量校验，详见 BUILD-INFO.txt 与 sha256sums。"
+          echo "released $TAG"
