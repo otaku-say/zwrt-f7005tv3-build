@@ -87,8 +87,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            .owrt-cache/dl
-            .owrt-cache/ccache
+            zwrt/dl
+            zwrt/.ccache
+            zwrt/staging_dir
           key: zwrt-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             zwrt-${{ github.ref_name }}-
@@ -119,14 +120,12 @@ jobs:
       - name: Configure zte_f7005tv3
         working-directory: zwrt
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/.owrt-cache/dl" "$GITHUB_WORKSPACE/.owrt-cache/ccache"
           cat > .config <<EOF
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_CCACHE=y
-          CONFIG_DOWNLOAD_FOLDER="$GITHUB_WORKSPACE/.owrt-cache/dl"
           EOF
           make defconfig
           echo "=== selected target ==="
@@ -139,16 +138,17 @@ jobs:
       - name: Build firmware
         working-directory: zwrt
         env:
-          CCACHE_DIR: ${{ github.workspace }}/.owrt-cache/ccache
-          CCACHE_MAXSIZE: 4G
-          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 3G
           CCACHE_COMPILERCHECK: content
         run: |
-          mkdir -p "$CCACHE_DIR"
+          echo "cache dirs before build:"
+          du -sh dl .ccache staging_dir 2>/dev/null || true
           ccache -z || true
           make -j"$(nproc)" || make -j1 V=s
           echo "=== ccache stats ==="
           ccache -s || true
+          echo "=== cache dirs after build ==="
+          du -sh dl .ccache staging_dir 2>/dev/null || true
 
       - name: Collect artifacts
         run: |
@@ -227,8 +227,9 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: |
-            .owrt-cache/dl
-            .owrt-cache/ccache
+            zwrt/dl
+            zwrt/.ccache
+            zwrt/staging_dir
           key: zwrt-${{ github.ref_name }}-${{ github.run_id }}
 
       - name: Publish release
