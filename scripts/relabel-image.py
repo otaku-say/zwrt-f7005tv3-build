@@ -65,6 +65,8 @@ def main():
         comp, bsize = squashfs_info(root_blob)
         tree = os.path.join(tmp, "tree")
         run(["unsquashfs", "-no-progress", "-d", tree, root_blob])
+        if os.geteuid() != 0:   # sudo 解包后属主是 root，交还给当前用户再改文件
+            run(["sudo", "chown", "-R", "%d:%d" % (os.getuid(), os.getgid()), tree])
 
         # 3) 改默认 LAN IP
         targets = [
