@@ -20,6 +20,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def run(cmd, **kw):
+    # squashfs 里含 /dev 设备节点，解/打包都需要 root
+    if os.geteuid() != 0 and cmd and cmd[0] in ("unsquashfs", "mksquashfs"):
+        cmd = ["sudo"] + list(cmd)
     r = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if r.returncode != 0:
         raise SystemExit("command failed: %s\n%s\n%s" % (" ".join(cmd), r.stdout, r.stderr))
