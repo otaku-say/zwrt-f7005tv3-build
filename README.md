@@ -47,6 +47,28 @@ console=ttyAMA0,115200 root=/dev/ubiblock0_0 ubi.block=0,rootfs
 
 首次构建没有缓存、耗时与之前相同；**从第二次起** `make download` 直接命中、重复编译基本全命中 ccache。
 
+## 网页升级时选哪个文件（重要）
+
+| 文件 | 能不能用来刷 |
+| :--- | :--- |
+| `immortalwrt-zte_f7005tv3-squashfs-sysupgrade-patched.bin` | **刷这个**（1 号机 192.168.1.1 用这个） |
+| `immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-192.168.2.1.bin` | **2 号机专用**（默认地址已写死 192.168.2.1） |
+| `zwrt-zte-zx279133-zte_f7005tv3-squashfs-sysupgrade.bin` | **只作参考，别刷**：内核内置 cmdline 没有 `root=`，写进 flash 后挂不上根文件系统，起不来只能 TTL 救 |
+
+区别只在 `kernel-1` 里那段内置 cmdline：上游是
+
+```
+earlycon console=ttyAMA0,115200n8 rootfstype=squashfs ro rootwait
+```
+
+（`CONFIG_CMDLINE_FORCE=y`，U-Boot 传的 bootargs 会被忽略），补丁版换成
+
+```
+console=ttyAMA0,115200 root=/dev/ubiblock0_0 ubi.block=0,rootfs
+```
+
+升级后可以 `cat /proc/cmdline` 复核，出现 `root=/dev/ubiblock0_0` 就对了。
+
 ## 手动触发
 
 Actions → `build-zwrt-f7005tv3` → Run workflow：
