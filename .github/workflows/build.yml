@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "build = 全量编译；probe = 参考件补丁自检；post = 用已发布 initramfs 生成可写 16MiB 槽镜像"
+        description: "build = 全量编译；probe = 参考件补丁自检；post = 生成可写 16MiB 内存版；relabel = 改默认 LAN IP 重打正式包"
         type: choice
-        options: [build, probe, post]
+        options: [build, probe, post, relabel]
         default: build
       upstream_ref:
         description: "上游 fxfall/ZWRT 的分支（默认 next）"
         default: next
+        type: string
+      lan_ip:
+        description: "relabel 模式用：把默认 LAN 管理地址改成这个（会写进 squashfs，扛得住恢复出厂）"
+        default: "192.168.1.1"
         type: string
   push:
     tags: ["v*"]
@@ -67,6 +71,39 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: initramfs-16m-writable
+          path: out/
+
+
+  relabel:
+    if: inputs.mode == 'relabel'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update -y && sudo apt-get install -y squashfs-tools python3
+      - name: Fetch latest sysupgrade
+        run: |
+          set -e
+          mkdir -p out
+          curl -sH "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);a=[x for x in d['assets'] if x['name'].endswith('squashfs-sysupgrade.bin')][0];print(a['browser_download_url'])" > /tmp/url
+          curl -sL -o in.bin "$(cat /tmp/url)"
+          ls -l in.bin
+      - name: Relabel default LAN IP
+        run: |
+          set -e
+          OUT="immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-${{ inputs.lan_ip }}.bin"
+          python3 scripts/relabel-image.py in.bin "${{ inputs.lan_ip }}" "out/$OUT"
+          echo "--- 复核：新 rootfs 里的默认 IP"
+          T=$(mktemp -d); tar -xf "out/$OUT" -C "$T"
+          unsquashfs -cat "$T"/*/root "/etc/uci-defaults/99-zte-onu-network" | grep -n "ipaddr"
+          echo "--- 复核：内核 cmdline"
+          python3 scripts/verify.py "out/$OUT"
+          sha256sum "out/$OUT" | tee out/sha256sums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sysupgrade-lan-${{ inputs.lan_ip }}
           path: out/
 
   build:
