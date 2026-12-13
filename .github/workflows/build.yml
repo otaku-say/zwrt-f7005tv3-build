@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "build = 全量编译上游最新代码；probe = 只对参考件跑 cmdline 补丁自检"
+        description: "build = 全量编译；probe = 参考件补丁自检；post = 用已发布 initramfs 生成可写 16MiB 槽镜像"
         type: choice
-        options: [build, probe]
+        options: [build, probe, post]
         default: build
       upstream_ref:
         description: "上游 fxfall/ZWRT 的分支（默认 next）"
@@ -42,6 +42,31 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: probe-sysupgrade-patched
+          path: out/
+
+
+  post:
+    if: inputs.mode == 'post'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch initramfs from latest release
+        run: |
+          set -e
+          mkdir -p out
+          curl -sH "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);a=[x for x in d['assets'] if x['name'].endswith('initramfs.itb')][0];print(a['browser_download_url'])" > /tmp/url
+          curl -sL -o out/initramfs.itb "$(cat /tmp/url)"
+          ls -l out
+      - name: Make writable 16MiB slot image
+        run: |
+          set -e
+          python3 scripts/make-initramfs-slot.py out/initramfs.itb out/immortalwrt-zte_f7005tv3-initramfs-16m-writable.bin
+          sha256sum out/immortalwrt-zte_f7005tv3-initramfs-16m-writable.bin | tee out/sha256sums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: initramfs-16m-writable
           path: out/
 
   build:
@@ -154,6 +179,13 @@ jobs:
             .owrt-cache/dl
             .owrt-cache/ccache
           key: zwrt-${{ github.ref_name }}-${{ github.run_id }}
+
+      - name: Writable 16MiB initramfs slot image
+        run: |
+          set -e
+          ITB=$(ls out/*f7005tv3*initramfs.itb | head -1)
+          python3 scripts/make-initramfs-slot.py "$ITB" out/immortalwrt-zte_f7005tv3-initramfs-16m-writable.bin
+          sha256sum out/immortalwrt-zte_f7005tv3-initramfs-16m-writable.bin
 
       - name: Build info
         run: |
