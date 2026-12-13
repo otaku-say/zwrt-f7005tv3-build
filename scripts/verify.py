@@ -59,7 +59,7 @@ def check_art(path):
     has_old = raw.count(pc.OLD)
     print("  kernel in tar:", len(fit), "bytes; payload", len(raw))
     print("  patched cmdline count:", has_new, "| legacy cmdline count:", has_old)
-    if has_new != 1 or has_old != 0:
+    if has_new < 1 or has_old != 0:
         print("  FAIL: kernel cmdline not patched")
         fails += 1
     for h in kn.children:

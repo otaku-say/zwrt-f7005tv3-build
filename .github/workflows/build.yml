@@ -29,7 +29,7 @@ jobs:
           set -e
           mkdir -p ref out
           API="https://api.github.com/repos/LionLuvia/zwrt-f7005tv3-build/releases"
-          URL=$(curl -fsSL "$API" | python3 -c "import sys,json;d=json.load(sys.stdin);t=[r for r in d if 'lumen' not in r['tag_name']][0];print(t['assets'][0]['browser_download_url'])")
+          URL=$(curl -fsSL "$API" | python3 -c "import sys,json;d=json.load(sys.stdin);t=[r for r in d if 'lumen' not in r['tag_name']][0];a=[x for x in t['assets'] if x['name'].endswith('squashfs-sysupgrade.bin')][0];print(a['browser_download_url'])")
           echo "ref asset: $URL"
           curl -fsSL -o ref/sysupgrade.bin "$URL"
           ls -l ref

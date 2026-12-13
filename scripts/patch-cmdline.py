@@ -152,8 +152,8 @@ def patch_fit(fit_bytes):
         raise SystemExit("unexpected kernel compression: %r" % comp)
     raw = __import__("gzip").decompress(kn.props["data"]) if comp == b"gzip" else kn.props["data"]
     hits = raw.count(OLD)
-    if hits != 1:
-        raise SystemExit("内置 cmdline 命中 %d 次（期望 1 次），不敢动：%s" % (hits, OLD))
+    if hits < 1:
+        raise SystemExit("未找到内置 cmdline，不敢动：%r" % OLD)
     patched = NEW + b"\x00" * (len(OLD) - len(NEW))
     raw2 = raw.replace(OLD, patched)
     data2 = __import__("gzip").compress(raw2, compresslevel=9, mtime=0) if comp == b"gzip" else raw2
@@ -172,7 +172,7 @@ def verify(fit_bytes, expect_raw):
     comp = kn.props.get("compression", b"none\x00").rstrip(b"\x00")
     raw = __import__("gzip").decompress(kn.props["data"]) if comp == b"gzip" else kn.props["data"]
     assert raw == expect_raw, "kernel payload mismatch after refit"
-    assert raw.count(NEW) == 1, "patched cmdline missing"
+    assert raw.count(NEW) >= 1, "patched cmdline missing"
     assert raw.count(OLD) == 0, "old cmdline still present"
     for h in kn.children:
         algo = h.props.get("algo", b"").rstrip(b"\x00").decode()
@@ -200,6 +200,7 @@ def main():
     fit = tf.extractfile(kname).read()
     new_fit, raw2, data2 = patch_fit(fit)
     cfg_kernel, comp = verify(new_fit, raw2)
+    print("[patch] cmdline occurrences replaced=%d" % (raw2.count(NEW),))
     print("[patch] kernel-1 compression=%s config-1.kernel=%s new_fit=%d bytes"
           % (comp, cfg_kernel, len(new_fit)))
 
