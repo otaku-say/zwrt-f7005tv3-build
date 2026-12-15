@@ -190,7 +190,7 @@ jobs:
              "rel/${TS}-immortalwrt-zte_f7005tv3-initramfs-16m-writable-lan-192.168.2.1.bin"
 
           echo "=== verify both sysupgrade images ==="
-          python3 scripts/verify.py rel/*lan-192.168.1.1.bin rel/*lan-192.168.2.1.bin
+          python3 scripts/verify.py rel/*squashfs-sysupgrade-lan-192.168.1.1.bin rel/*squashfs-sysupgrade-lan-192.168.2.1.bin
           echo "=== verify 192.168.2.1 default ip inside rootfs ==="
           T=$(mktemp -d); tar -xf "rel/${TS}-immortalwrt-zte_f7005tv3-squashfs-sysupgrade-lan-192.168.2.1.bin" -C "$T"
           sudo unsquashfs -cat "$T"/*/root "/etc/uci-defaults/99-zte-onu-network" | grep -n "ipaddr"
