@@ -114,7 +114,30 @@ jobs:
       - name: Install feeds
         working-directory: zwrt
         run: |
-          ./scripts/feeds update -a
+          set -e
+          FEEDS=$(sed -n 's/^src-[a-z]*[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' feeds.conf.default)
+          echo "feeds: $FEEDS"
+          for attempt in 1 2 3 4; do
+            echo "=== feeds update attempt ${attempt} ==="
+            ./scripts/feeds update -a || true
+            missing=""
+            for f in $FEEDS; do
+              if [ ! -d "feeds/$f" ] || [ ! -f "feeds/$f.index" ]; then
+                missing="$missing $f"
+              fi
+            done
+            if [ -z "$missing" ]; then
+              echo "all feeds present"
+              break
+            fi
+            echo "missing/broken feeds:${missing} — cleaning and retrying in 10s"
+            for m in $missing; do rm -rf "feeds/$m" "feeds/$m.index"; done
+            sleep 10
+            if [ "$attempt" = "4" ]; then
+              echo "feeds update failed after 4 attempts"
+              exit 1
+            fi
+          done
           ./scripts/feeds install -a
 
       - name: Configure zte_f7005tv3
